@@ -217,6 +217,22 @@ class ClaudeApiRun(unittest.TestCase):
                 self.assertIn('REFUSED', result.stderr)
         self.assertFalse(self.out.exists())
 
+    def test_allowed_code_folder_inside_a_denied_one(self):
+        self.configure()
+        denied = self.base / 'private'
+        for name in ('code', 'code-fix/sub', 'data', 'data/code'):
+            (denied / name).mkdir(parents=True)
+        (self.cfg / 'deny-paths').write_text(str(denied) + '\n')
+        (self.cfg / 'allow-paths').write_text('# code only\n' + str(denied) + '/code*\n')
+        link = denied / 'code-link'
+        link.symlink_to(denied / 'data')
+        for path in (denied / 'code', denied / 'code-fix' / 'sub'):
+            with self.subTest(path=path):
+                self.run_tool('run', '--workspace', str(path), TASK)
+        for path in (denied, denied / 'data', denied / 'data' / 'code', denied / 'code' / '..', link, Path.home()):
+            with self.subTest(path=path):
+                self.assertIn('REFUSED', self.run_tool('run', '--workspace', str(path), TASK, code=3).stderr)
+
     def test_key_file_and_failed_key_command(self):
         key_file = self.cfg / 'api-key'
         key_file.write_text(KEY + '\n')

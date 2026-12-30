@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from datetime import date, datetime, time as clock_time
 from decimal import Decimal, InvalidOperation
 import fcntl
+import fnmatch
 import json
 import math
 import os
@@ -151,6 +152,33 @@ def deny_list():
     return paths
 
 
+def is_allowed(ws):
+    """Return True when an entry of allow-paths matches the resolved workspace or one of its parents.
+
+    An entry is a folder inside a deny-paths folder that holds only code. Its last part may have wildcards.
+    The built-in deny list has no exceptions.
+    """
+    try:
+        lines = (CONFIG_DIR / 'allow-paths').read_text(encoding='utf-8').splitlines()
+    except FileNotFoundError:
+        return False
+    except (OSError, UnicodeError):
+        raise RunError('cannot read the workspace allow list', 2) from None
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        entry = Path(os.path.expanduser(line))
+        try:
+            parent = entry.parent.resolve()
+        except (OSError, RuntimeError):
+            raise RunError('cannot resolve an entry in the workspace allow list', 2) from None
+        if any(p.parent == parent and p != parent and fnmatch.fnmatchcase(p.name, entry.name)
+               for p in (ws, *ws.parents)):
+            return True
+    return False
+
+
 def check_workspace(path):
     """Resolve the workspace, including symlinks, before testing deny prefixes."""
     try:
@@ -161,7 +189,10 @@ def check_workspace(path):
         raise RunError('REFUSED: workspace is not a directory: %s' % ws, 3)
     if ws == HOME.resolve() or ws == Path('/'):
         raise RunError('REFUSED: workspace may not be your home or /; pick the project folder.', 3)
+    allowed = is_allowed(ws)
     for deny in deny_list():
+        if allowed and deny not in DEFAULT_DENY:
+            continue
         try:
             deny = deny.resolve()
         except (OSError, RuntimeError):

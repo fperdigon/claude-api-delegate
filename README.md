@@ -99,7 +99,7 @@ The optional cap adds the SDK's estimated USD costs logged on this machine since
 
 ## Data boundary
 
-**Code tasks only.** Use workspaces containing code you may share with Anthropic. Keep client documents, transcripts, personal data, credentials and other secrets out of tasks and workspaces. The wrapper refuses `/`, your home directory, paths under `~/.config`, `~/.ssh`, `~/.claude`, `~/.gnupg`, `~/.kube`, `~/.aws`, `~/.docker`, and `~/.password-store`, and paths in `~/.config/claude-api-run/deny-paths`. Add one path per line.
+**Code tasks only.** Use workspaces containing code you may share with Anthropic. Keep client documents, transcripts, personal data, credentials and other secrets out of tasks and workspaces. The wrapper refuses `/`, your home directory, paths under `~/.config`, `~/.ssh`, `~/.claude`, `~/.gnupg`, `~/.kube`, `~/.aws`, `~/.docker`, and `~/.password-store`, and paths in `~/.config/claude-api-run/deny-paths`. Add one path per line. To allow a code folder inside one of the folders in `deny-paths`, add it to `~/.config/claude-api-run/allow-paths`; the last part of the path may have wildcards (`~/projects/client/app*`). The built-in list has no exceptions.
 
 This tool is **not a sandbox**. Only use trusted code workspaces. The worker receives a minimal environment and a private Claude config directory, with user, project and local settings disabled and no MCP servers configured. It holds the dedicated API key during the run. In `--yolo` mode, shell commands have the filesystem access of your user account.
 
