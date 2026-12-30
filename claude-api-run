@@ -1,0 +1,647 @@
+#!/usr/bin/env python3
+"""claude-api-run delegates one code task through the Claude Agent SDK.
+
+Commands: run, status, ping and models. Configuration lives in
+~/.config/claude-api-run/env (KEY=value, no secrets). Run status to check it.
+Only delegate code you may share with Anthropic. See README.md for setup.
+"""
+import argparse
+import calendar
+from contextlib import contextmanager
+from datetime import date, datetime, time as clock_time
+from decimal import Decimal, InvalidOperation
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+HOME = Path.home()
+SCRIPT_DIR = Path(__file__).resolve().parent
+CONFIG_DIR = Path(os.environ.get('CLAUDE_API_RUN_CONFIG_DIR', HOME / '.config/claude-api-run'))
+STATE_DIR = Path(os.environ.get('CLAUDE_API_RUN_STATE_DIR', HOME / '.local/state/claude-api-run'))
+WORKER_CMD = os.environ.get('CLAUDE_API_RUN_WORKER_CMD')
+WORKER_GRACE = 20
+KILL_GRACE = 3
+KEY_COMMAND = 'CLAUDE_API_RUN_KEY_COMMAND'
+KEY_FILE = 'CLAUDE_API_RUN_KEY_FILE'
+MONTHLY_BUDGET = 'CLAUDE_API_RUN_MONTHLY_BUDGET'
+CYCLE_DAY = 'CLAUDE_API_RUN_CYCLE_DAY'
+MODELS = {'sonnet': 'claude-sonnet-5-6', 'opus': 'claude-opus-5-6', 'haiku': 'claude-haiku-5-5'}
+RESULT_CODES = {'ok': 0, 'error': 1, 'credits_exhausted': 5, 'max_budget': 7, 'timeout': 124}
+CREDIT_ERROR = 'The API credits ran out. Nothing was charged beyond the balance. Work in the folder may be incomplete.'
+TIMEOUT_RESULT = dict(kind='timeout', result='', total_cost_usd=None, model_usage=None,
+                      num_turns=None, session_id=None, permission_denials=[],
+                      error='The worker did not exit after the timeout.')
+
+# Put installation-specific client and personal folders in deny-paths.
+DEFAULT_DENY = [
+    HOME / '.config', HOME / '.ssh', HOME / '.claude', HOME / '.gnupg', HOME / '.kube',
+    HOME / '.aws', HOME / '.docker', HOME / '.password-store',
+]
+
+SDK_PROBE = '''
+import os
+from importlib.metadata import distribution
+dist = distribution("claude-agent-sdk")
+print(dist.version)
+cli = dist.locate_file("claude_agent_sdk/_bundled/claude")
+print("bundled" if cli.is_file() and os.access(cli, os.X_OK) else "missing")
+'''
+
+
+class RunError(Exception):
+    def __init__(self, message, code=1):
+        super().__init__(message)
+        self.code = code
+
+
+def load_config():
+    """Read KEY=value lines, skipping comments and blank lines."""
+    path = CONFIG_DIR / 'env'
+    data = {}
+    try:
+        lines = path.read_text(encoding='utf-8').splitlines()
+    except FileNotFoundError:
+        return data
+    except (OSError, UnicodeError):
+        raise RunError('cannot read the configuration file %s' % path, 2) from None
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith('#') or '=' not in line:
+            continue
+        key, value = line.split('=', 1)
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1]
+        data[key.strip()] = value
+    return data
+
+
+def budget_settings(cfg):
+    """Parse the optional monthly cap and local billing cycle day."""
+    budget = None
+    if cfg.get(MONTHLY_BUDGET):
+        try:
+            budget = Decimal(cfg[MONTHLY_BUDGET])
+        except InvalidOperation:
+            budget = Decimal('NaN')
+        if not budget.is_finite() or budget < 0:
+            raise ValueError(MONTHLY_BUDGET + ' must be a nonnegative USD amount')
+    day = cfg.get(CYCLE_DAY, '1')
+    if not re.fullmatch(r'[0-9]{1,2}', day) or not 1 <= int(day) <= 31:
+        raise ValueError(CYCLE_DAY + ' must be an integer from 1 to 31')
+    return budget, int(day)
+
+
+def config_problems(cfg):
+    problems = []
+    if cfg.get(KEY_COMMAND) and cfg.get(KEY_FILE):
+        problems.append('set only one of %s and %s' % (KEY_COMMAND, KEY_FILE))
+    elif not (cfg.get(KEY_COMMAND) or cfg.get(KEY_FILE)):
+        problems.append('set %s or %s' % (KEY_COMMAND, KEY_FILE))
+    elif cfg.get(KEY_COMMAND):
+        try:
+            argv = shlex.split(cfg[KEY_COMMAND])
+            if not argv or not argv[0]:
+                raise ValueError
+            if not any('{out}' in part for part in argv):
+                problems.append(KEY_COMMAND + ' must contain {out}')
+        except ValueError:
+            problems.append(KEY_COMMAND + ' must be a valid command')
+    try:
+        budget_settings(cfg)
+    except ValueError as error:
+        problems.append(str(error))
+    return problems
+
+
+def need_config():
+    cfg = load_config()
+    problems = config_problems(cfg)
+    if problems:
+        raise RunError('is not configured yet; in %s: %s. Run `claude-api-run status`.'
+                       % (CONFIG_DIR / 'env', ', '.join(problems)), 2)
+    return cfg
+
+
+def deny_list():
+    paths = list(DEFAULT_DENY)
+    try:
+        lines = (CONFIG_DIR / 'deny-paths').read_text(encoding='utf-8').splitlines()
+    except FileNotFoundError:
+        return paths
+    except (OSError, UnicodeError):
+        raise RunError('cannot read the workspace deny list', 2) from None
+    for line in lines:
+        line = line.strip()
+        if line and not line.startswith('#'):
+            paths.append(Path(os.path.expanduser(line)))
+    return paths
+
+
+def check_workspace(path):
+    """Resolve the workspace, including symlinks, before testing deny prefixes."""
+    try:
+        ws = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise RunError('REFUSED: workspace does not exist or is inaccessible: %s' % path, 3) from None
+    if not ws.is_dir():
+        raise RunError('REFUSED: workspace is not a directory: %s' % ws, 3)
+    if ws == HOME.resolve() or ws == Path('/'):
+        raise RunError('REFUSED: workspace may not be your home or /; pick the project folder.', 3)
+    for deny in deny_list():
+        try:
+            deny = deny.resolve()
+        except (OSError, RuntimeError):
+            raise RunError('cannot resolve an entry in the workspace deny list', 2) from None
+        if ws == deny or deny in ws.parents:
+            raise RunError('REFUSED: %s is under %s, which may hold client, personal or secret data. '
+                           'Claude is for code only.' % (ws, deny), 3)
+    return ws
+
+
+def base_env():
+    return {
+        'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
+        'HOME': str(HOME),
+        'LANG': os.environ.get('LANG', 'C.UTF-8'),
+        'TERM': 'dumb',
+        'NO_COLOR': '1',
+    }
+
+
+def worker_env(key, mode):
+    home = STATE_DIR.resolve() / 'home'
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    home.chmod(0o700)
+    env = dict(base_env(), ANTHROPIC_API_KEY=key, CLAUDE_CONFIG_DIR=str(home),
+               CLAUDE_CODE_DISABLE_AUTO_MEMORY='1',
+               CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1')
+    if mode == 'yolo':
+        # Remove the key from the environment of shell commands. The CLI's own option,
+        # CLAUDE_CODE_SUBPROCESS_ENV_SCRUB, disables edit and bypass permissions.
+        env['CLAUDE_CODE_SHELL_PREFIX'] = str(SCRIPT_DIR / 'hide-key.sh')
+    return env
+
+
+def interpreter(cfg):
+    return os.path.expanduser(cfg.get('CLAUDE_API_RUN_PYTHON') or str(SCRIPT_DIR / '.venv/bin/python'))
+
+
+def sdk_status(python):
+    try:
+        result = subprocess.run([python, '-I', '-c', SDK_PROBE], env=base_env(),
+                                capture_output=True, text=True, timeout=10)
+        if result.returncode == 0:
+            version, bundled = result.stdout.strip().splitlines()
+            return version, bundled == 'bundled'
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return None, False
+
+
+def worker_command(cfg):
+    if WORKER_CMD:
+        try:
+            argv = shlex.split(WORKER_CMD)
+            executable = shutil.which(argv[0]) if argv and argv[0] else None
+            if executable:
+                argv[0] = os.path.abspath(executable)
+                return argv
+        except ValueError:
+            pass
+        raise RunError('CLAUDE_API_RUN_WORKER_CMD is not an executable command', 2)
+    python = shutil.which(interpreter(cfg))
+    if not python or not sdk_status(python)[1]:
+        raise RunError('the SDK or its bundled CLI is missing. Run `claude-api-run status`.', 2)
+    return [os.path.abspath(python), '-I', str(SCRIPT_DIR / 'agent_worker.py')]
+
+
+def signal_group(proc, sig):
+    try:
+        os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        pass
+
+
+def stop_group(proc):
+    """Allow a brief TERM grace period, then kill any remaining group members."""
+    signal_group(proc, signal.SIGTERM)
+    try:
+        return proc.communicate(timeout=KILL_GRACE)
+    except subprocess.TimeoutExpired:
+        signal_group(proc, signal.SIGKILL)
+        return proc.communicate()
+    finally:
+        signal_group(proc, signal.SIGKILL)
+
+
+def run_key_command(cfg, path):
+    argv = [part.replace('{out}', str(path)) for part in shlex.split(cfg[KEY_COMMAND])]
+    try:
+        with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, start_new_session=True) as proc:
+            try:
+                code = proc.wait(timeout=120)
+            except subprocess.TimeoutExpired:
+                stop_group(proc)
+                raise RunError('key command timed out', 4) from None
+            except KeyboardInterrupt:
+                signal_group(proc, signal.SIGKILL)
+                proc.wait()
+                raise
+    except (OSError, ValueError):
+        raise RunError('key command failed to start', 4) from None
+    if code or not path.is_file() or path.is_symlink():
+        raise RunError('the key command did not write the key (exit %s)' % code, 4)
+    path.chmod(0o600)
+
+
+def read_key(path):
+    try:
+        if not path.is_file():
+            raise RunError('key file not found or empty', 4)
+        with path.open(encoding='utf-8') as stream:
+            if os.fstat(stream.fileno()).st_mode & 0o077:
+                raise RunError('key file is readable by other users; run chmod 600 on it', 4)
+            key = stream.read().strip()
+    except (OSError, UnicodeError, ValueError):
+        raise RunError('could not read the key file', 4) from None
+    if not key:
+        raise RunError('key file not found or empty', 4)
+    if any(char in key for char in '\r\n\0'):
+        raise RunError('key file must contain one API key', 4)
+    return key
+
+
+@contextmanager
+def fetch_key(cfg):
+    """Use an existing private file, or delete the command's temp key on exit."""
+    if cfg.get(KEY_FILE):
+        yield read_key(Path(os.path.expanduser(cfg[KEY_FILE])))
+        return
+    with tempfile.TemporaryDirectory(prefix='claude-api-run-') as tmp:
+        path = Path(tmp) / 'credential'
+        try:
+            run_key_command(cfg, path)
+        except OSError:
+            raise RunError('could not prepare the temporary key file', 4) from None
+        yield read_key(path)
+
+
+def model_id(cfg, choice):
+    if choice in MODELS:
+        return cfg.get('CLAUDE_API_RUN_MODEL_' + choice.upper()) or MODELS[choice]
+    return choice
+
+
+def cycle_dates(today, day):
+    """Return the start and next renewal dates, clamping each month separately."""
+    def in_month(offset):
+        year, month = divmod(today.year * 12 + today.month - 1 + offset, 12)
+        month += 1
+        return date(year, month, min(day, calendar.monthrange(year, month)[1]))
+
+    start = in_month(0)
+    return (in_month(-1), start) if today < start else (start, in_month(1))
+
+
+def cycle_spend(start):
+    """Sum the local estimates and count runs without estimates."""
+    boundary = datetime.combine(start, clock_time.min).astimezone()
+    spend, unknown = Decimal(0), 0
+    try:
+        log = (STATE_DIR / 'runs.log').open(encoding='utf-8', errors='replace')
+    except FileNotFoundError:
+        return spend, unknown
+    with log:
+        fcntl.flock(log, fcntl.LOCK_SH)
+        for line in log:
+            try:
+                entry = json.loads(line, parse_float=Decimal, parse_constant=Decimal)
+                if datetime.fromisoformat(entry['at']).astimezone() < boundary:
+                    continue
+                cost = entry['cost_usd']
+                if cost is None:
+                    unknown += 1
+                elif type(cost) in (int, Decimal) and Decimal(cost).is_finite() and cost >= 0:
+                    spend += cost
+            except (ValueError, TypeError, KeyError, ArithmeticError, OSError):
+                continue
+    return spend, unknown
+
+
+def log_run(entry):
+    STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = STATE_DIR / 'runs.log'
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o600)
+    with os.fdopen(fd, 'a+b') as log:
+        fcntl.flock(log, fcntl.LOCK_EX)
+        if log.tell():
+            log.seek(-1, os.SEEK_END)
+            if log.read(1) != b'\n':
+                log.write(b'\n')
+        log.write((json.dumps(entry) + '\n').encode('utf-8'))
+
+
+def git(workspace, *args):
+    try:
+        return subprocess.run(['git', '-C', str(workspace), *args],
+                              capture_output=True, encoding='utf-8', errors='replace')
+    except OSError:
+        raise RunError('git is required for --worktree') from None
+
+
+def make_worktree(workspace, name):
+    name = name or datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', name) or '..' in name or name.endswith(('.', '.lock')):
+        raise RunError('invalid worktree name: use letters, digits, dots, underscores or hyphens')
+    result = git(workspace, 'rev-parse', '--show-toplevel')
+    if result.returncode:
+        raise RunError('workspace is not a git repository')
+    root = Path(result.stdout.rstrip('\n')).resolve()
+    if git(root, 'rev-parse', '--verify', 'HEAD').returncode:
+        raise RunError('the repository needs a commit at HEAD to create a worktree')
+    branch = 'claude-api-run/' + name
+    path = STATE_DIR.resolve() / 'worktrees' / (root.name + '-' + name)
+    if path.exists() or path.is_symlink() or git(root, 'show-ref', '--verify', '--quiet',
+                                               'refs/heads/' + branch).returncode == 0:
+        raise RunError('worktree path or branch already exists for %s' % name)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    result = git(root, 'worktree', 'add', '-b', branch, str(path), 'HEAD')
+    if result.returncode:
+        raise RunError('git worktree add failed: ' + result.stderr.strip())
+    print('worktree: %s (branch %s); uncommitted changes are not included.' % (path, branch),
+          file=sys.stderr)
+    folder = path / workspace.relative_to(root)
+    if not folder.is_dir():
+        raise RunError('workspace subfolder is missing from the worktree at HEAD: %s' % folder)
+    folder = check_workspace(folder)
+    if folder != path and path not in folder.parents:
+        raise RunError('workspace subfolder resolves outside the worktree: %s' % folder)
+    return folder
+
+
+def redact(value, key):
+    if isinstance(value, str):
+        return value.replace(key, '[redacted]')
+    if isinstance(value, dict):
+        return {redact(name, key): redact(item, key) for name, item in value.items()}
+    if isinstance(value, list):
+        return [redact(item, key) for item in value]
+    return value
+
+
+def run_worker(argv, request, key):
+    with subprocess.Popen(argv, cwd=request['workspace'], env=worker_env(key, request['mode']),
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          encoding='utf-8', errors='replace', start_new_session=True) as proc:
+        backstop = False
+        try:
+            stdout, stderr = proc.communicate(json.dumps(request), timeout=request['timeout'] + WORKER_GRACE)
+        except subprocess.TimeoutExpired:
+            backstop = True
+            stdout, stderr = stop_group(proc)
+        except KeyboardInterrupt:
+            signal_group(proc, signal.SIGKILL)
+            proc.wait()
+            raise
+        try:
+            response = json.loads(stdout)
+            if not isinstance(response, dict) or response.get('kind') not in RESULT_CODES:
+                raise ValueError
+        except (ValueError, TypeError):
+            if backstop:
+                return TIMEOUT_RESULT.copy()
+            tail = redact(stderr, key).strip()[-2000:]
+            raise RunError('worker exited without a JSON result (exit %s)%s'
+                           % (proc.returncode, ':\n' + tail if tail else ''))
+        if backstop:
+            response['kind'] = 'timeout'
+        if response['kind'] == 'timeout':
+            signal_group(proc, signal.SIGKILL)
+        # Keep protocol keys and kind stable while removing the key from free text.
+        return {name: value if name == 'kind' else redact(value, key)
+                for name, value in response.items()}
+
+
+def report_result(response, request, as_json):
+    kind = response['kind']
+    if as_json:
+        print(json.dumps(response))
+    elif kind in ('ok', 'timeout') and response.get('result'):
+        print(response['result'])
+    if kind == 'credits_exhausted':
+        print(CREDIT_ERROR, file=sys.stderr)
+    elif kind == 'max_budget':
+        print('The task budget was reached. Work may be incomplete. Check `git diff`.', file=sys.stderr)
+    elif kind == 'timeout':
+        print('claude-api-run: timed out after %ss' % request['timeout'], file=sys.stderr)
+    elif kind == 'error':
+        print('claude-api-run: %s' % (response.get('error') or 'agent error'), file=sys.stderr)
+    return RESULT_CODES[kind]
+
+
+def execute(cfg, workspace, task, model, mode, timeout, max_budget=None, as_json=False, worktree=None):
+    argv = worker_command(cfg)
+    budget, day = budget_settings(cfg)
+    now = datetime.now().astimezone()
+    if budget is not None:
+        start, renewal = cycle_dates(now.date(), day)
+        spend, _ = cycle_spend(start)
+        if spend >= budget:
+            raise RunError('monthly budget reached ($%.2f of $%s estimated). '
+                           'The cycle renews on %s local time.' % (spend, budget, renewal), 6)
+    if worktree is not None:
+        workspace = make_worktree(workspace, worktree)
+    request = dict(workspace=str(workspace), task=task, model=model, mode=mode,
+                   timeout=timeout, max_budget_usd=max_budget)
+    start = time.monotonic()
+    code, turns, cost = 1, None, None
+    print('claude-api-run: %s (%s)' % (model, mode), file=sys.stderr)
+    try:
+        with fetch_key(cfg) as key:
+            response = run_worker(argv, request, key)
+        price = response.get('total_cost_usd')
+        if type(price) in (float, int) and math.isfinite(price) and price >= 0:
+            cost = price
+        count = response.get('num_turns')
+        if type(count) is int and count >= 0:
+            turns = count
+        code = report_result(response, request, as_json)
+        return code
+    except RunError as error:
+        code = error.code
+        raise
+    finally:
+        log_run(dict(at=now.isoformat(), workspace=str(workspace), model=model, mode=mode,
+                     exit=code, seconds=round(time.monotonic() - start, 1), cost_usd=cost, turns=turns))
+        print('cost: ~$%.4f (estimate)' % cost if cost is not None else 'cost: unknown', file=sys.stderr)
+
+
+def cmd_run(args):
+    cfg = need_config()
+    workspace = check_workspace(args.workspace or Path.cwd())
+    task = sys.stdin.read() if args.task == '-' else args.task
+    if not task.strip():
+        raise RunError('empty task')
+    mode = 'readonly' if args.readonly else ('yolo' if args.yolo else 'edit')
+    return execute(cfg, workspace, task, model_id(cfg, args.model), mode, args.timeout,
+                   args.max_budget, args.json, args.worktree)
+
+
+def cmd_ping(args):
+    cfg = need_config()
+    with tempfile.TemporaryDirectory(prefix='claude-api-ping-') as tmp:
+        return execute(cfg, Path(tmp).resolve(), 'Reply with exactly: OK',
+                       model_id(cfg, args.model), 'readonly', 120)
+
+
+def cmd_status(_args):
+    try:
+        cfg = load_config()
+    except RunError as error:
+        print('NOT READY: ' + str(error))
+        return 2
+    problems = config_problems(cfg)
+    python = interpreter(cfg)
+    version, bundled = sdk_status(python)
+    print('SDK            :', version or 'NOT INSTALLED', '(%s)' % python)
+    print('bundled CLI    :', 'present' if bundled else 'missing')
+    if WORKER_CMD:
+        print('worker command : test override set')
+        try:
+            worker_command(cfg)
+        except RunError as error:
+            problems.append(str(error))
+    elif not bundled:
+        problems.append('SDK or bundled CLI missing')
+    path = CONFIG_DIR / 'env'
+    print('config file    :', path, '(present)' if path.exists() else '(missing)')
+    for source in (KEY_COMMAND, KEY_FILE):
+        print('%-28s: %s' % (source, '(set)' if cfg.get(source) else '-- not set'))
+    for tier in MODELS:
+        print('%-28s: %s' % ('CLAUDE_API_RUN_MODEL_' + tier.upper(), model_id(cfg, tier)))
+    print('config home    :', STATE_DIR / 'home')
+    try:
+        print('deny list      :', len(deny_list()), 'prefixes')
+    except RunError as error:
+        problems.append(str(error))
+    try:
+        budget, day = budget_settings(cfg)
+    except ValueError:
+        pass  # The configuration problems below identify the invalid field.
+    else:
+        start, renewal = cycle_dates(date.today(), day)
+        spend, unknown = cycle_spend(start)
+        print('cycle          :', 'day %s, %s through renewal on %s (local dates)' % (day, start, renewal))
+        print('cycle spend    : $%.4f estimated (%s with unknown cost)' % (spend, unknown))
+        print('monthly budget :', '$%s' % budget if budget is not None else '-- no cap')
+    print('NOT READY: ' + ', '.join(problems) if problems else 'READY')
+    return 2 if problems else 0
+
+
+def list_models(key):
+    base = 'https://api.anthropic.com/v1/models'
+    cursor, seen = None, set()
+    while True:
+        url = base if cursor is None else base + '?' + urllib.parse.urlencode({'after_id': cursor})
+        request = urllib.request.Request(url, headers={'anthropic-version': '2023-06-01'})
+        request.add_unredirected_header('x-api-key', key)
+        with urllib.request.urlopen(request, timeout=30) as response:
+            page = json.load(response)
+        for model in page['data']:
+            if not isinstance(model['id'], str):
+                raise ValueError
+            print(redact(model['id'], key))
+        if not page['has_more']:
+            return
+        cursor = page['last_id']
+        if not isinstance(cursor, str) or not cursor or cursor in seen:
+            raise ValueError
+        seen.add(cursor)
+
+
+def cmd_models(_args):
+    cfg = need_config()
+    with fetch_key(cfg) as key:
+        try:
+            list_models(key)
+        except urllib.error.HTTPError as error:
+            with error:
+                try:
+                    exhausted = b'credit balance is too low' in error.read(65536).lower()
+                except OSError:
+                    exhausted = False
+            if exhausted:
+                raise RunError(CREDIT_ERROR, 5) from None
+            raise RunError('models request failed (HTTP %s)' % error.code) from None
+        except (ValueError, TypeError, KeyError):
+            raise RunError('invalid response from the models API') from None
+        except OSError:
+            raise RunError('could not reach the models API') from None
+    return 0
+
+
+def positive(value):
+    try:
+        number = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError('must be a number') from None
+    if not math.isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError('must be positive')
+    return number
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest='command', required=True)
+    run = sub.add_parser('run', help='delegate one code task')
+    run.add_argument('--workspace', type=Path, help='project folder (default: cwd)')
+    run.add_argument('--model', default='sonnet', help='sonnet (default), opus, haiku or an explicit model id')
+    modes = run.add_mutually_exclusive_group()
+    modes.add_argument('--readonly', action='store_true', help='read files and answer')
+    modes.add_argument('--yolo', action='store_true', help='also allow shell commands')
+    run.add_argument('--worktree', nargs='?', const='', help='create a git worktree (optional name)')
+    run.add_argument('--timeout', type=positive, default=1800, help='seconds (default: 1800)')
+    run.add_argument('--max-budget', type=positive, help='per-task estimated budget in USD (default: unset)')
+    run.add_argument('--json', action='store_true', help='print the worker result as JSON')
+    run.add_argument('task', nargs='?', help='task text, or - to read from stdin')
+    sub.add_parser('status', help='show configuration and cycle spend')
+    ping = sub.add_parser('ping', help='send one tiny read-only request')
+    ping.add_argument('--model', default='haiku')
+    sub.add_parser('models', help='list model IDs available to the API key')
+    args = parser.parse_args(argv)
+    if args.command == 'run' and args.task is None:
+        # With only one token after --worktree, it is the required task.
+        if not args.worktree:
+            run.error('the following arguments are required: task')
+        args.task, args.worktree = args.worktree, ''
+    try:
+        return {'run': cmd_run, 'status': cmd_status, 'ping': cmd_ping, 'models': cmd_models}[args.command](args)
+    except RunError as error:
+        prefix = '' if error.code == 3 else 'claude-api-run: '
+        print(prefix + str(error), file=sys.stderr)
+        return error.code
+    except KeyboardInterrupt:
+        print('claude-api-run: interrupted', file=sys.stderr)
+        return 1
+    except OSError as error:
+        print('claude-api-run: %s' % error, file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
